@@ -1,0 +1,8 @@
+out/
+target/
+*.class
+flashkv-data/
+bench-data/
+.idea/
+*.iml
+.vscode/

@@ -1,0 +1,320 @@
+package com.sidhvik.flashkv.engine;
+
+import com.sidhvik.flashkv.cache.LRUCache;
+import com.sidhvik.flashkv.compaction.Compactor;
+import com.sidhvik.flashkv.compaction.MergedIterator;
+import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.core.KVStore;
+import com.sidhvik.flashkv.core.SearchResult;
+import com.sidhvik.flashkv.memtable.SkipListMemtable;
+import com.sidhvik.flashkv.sstable.SSTableReader;
+import com.sidhvik.flashkv.sstable.SSTableWriter;
+import com.sidhvik.flashkv.wal.WriteAheadLog;
+
+import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
+/**
+ * The LSM-tree storage engine that wires every layer together.
+ *
+ * Write path:  WAL append (durability) -> skip-list memtable (sorted buffer)
+ *              -> when full, flush as an immutable SSTable -> when enough
+ *              tables pile up, k-way merge compaction collapses them to one.
+ *
+ * Read path:   LRU cache -> memtable -> SSTables newest-to-oldest, where
+ *              each table is guarded by a bloom filter and located via
+ *              sparse-index binary search.
+ *
+ * Crash recovery: on open, replay the WAL into a fresh memtable; SSTables
+ * are immutable and self-describing, so they are simply re-opened.
+ *
+ * Concurrency model: coarse-grained — every public operation synchronizes
+ * on the engine. Simple and correct; see README roadmap for the
+ * finer-grained design used by production engines.
+ */
+public final class LSMEngine implements KVStore {
+
+    /** Tuning knobs, chosen so defaults behave well for ~100-byte values. */
+    public static final class Config {
+        public long memtableFlushBytes = 1L << 20; // 1 MiB
+        public int compactionThreshold = 4;        // tables before full merge
+        public int cacheCapacity = 10_000;         // entries in the read cache
+    }
+
+    private static final String SSTABLE_PREFIX = "sstable-";
+    private static final String SSTABLE_SUFFIX = ".db";
+    private static final String WAL_FILE = "wal.log";
+    private static final String LOCK_FILE = "LOCK";
+
+    private final Path dir;
+    private final Config config;
+    private final LRUCache<String, byte[]> cache;
+    /** Newest table first — read order and shadowing order. */
+    private final List<SSTableReader> sstables = new ArrayList<>();
+    private SkipListMemtable memtable = new SkipListMemtable();
+    private WriteAheadLog wal;
+    private FileChannel lockChannel;
+    private FileLock dirLock;
+    private long nextSequence = 1;
+    private boolean closed = false;
+
+    private LSMEngine(Path dir, Config config) {
+        this.dir = dir;
+        this.config = config;
+        this.cache = new LRUCache<>(config.cacheCapacity);
+    }
+
+    public static LSMEngine open(Path dir) throws IOException {
+        return open(dir, new Config());
+    }
+
+    public static LSMEngine open(Path dir, Config config) throws IOException {
+        Files.createDirectories(dir);
+        LSMEngine engine = new LSMEngine(dir, config);
+        engine.acquireDirectoryLock();
+        try {
+            engine.loadSSTables();
+            engine.recoverFromWal();
+        } catch (IOException e) {
+            engine.releaseDirectoryLock();
+            throw e;
+        }
+        return engine;
+    }
+
+    @Override
+    public synchronized void put(String key, byte[] value) throws IOException {
+        requireOpen();
+        if (key == null || value == null) {
+            throw new IllegalArgumentException("key and value must be non-null");
+        }
+        wal.append(key, value);
+        memtable.put(key, value);
+        cache.put(key, value);
+        maybeFlush();
+    }
+
+    @Override
+    public synchronized void delete(String key) throws IOException {
+        requireOpen();
+        wal.append(key, null);
+        memtable.put(key, null);
+        cache.remove(key);
+        maybeFlush();
+    }
+
+    @Override
+    public synchronized byte[] get(String key) throws IOException {
+        requireOpen();
+        byte[] cached = cache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+
+        Entry inMemory = memtable.get(key);
+        if (inMemory != null) {
+            return inMemory.value(); // null here means tombstone -> deleted
+        }
+
+        for (SSTableReader table : sstables) {
+            SearchResult result = table.get(key);
+            switch (result.kind()) {
+                case FOUND -> {
+                    cache.put(key, result.value());
+                    return result.value();
+                }
+                case TOMBSTONE -> {
+                    return null; // Deleted in a newer table; stop searching.
+                }
+                case NOT_FOUND -> {
+                    // Keep looking in older tables.
+                }
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public synchronized List<Entry> scan(String from, String to) throws IOException {
+        requireOpen();
+        List<MergedIterator.Source> sources = new ArrayList<>();
+        sources.add(new MergedIterator.Source(
+                memtable.rangeIterator(from, to), Long.MAX_VALUE));
+        for (SSTableReader table : sstables) {
+            sources.add(new MergedIterator.Source(
+                    table.rangeIterator(from, to), table.sequence()));
+        }
+        List<Entry> results = new ArrayList<>();
+        try (MergedIterator merged = new MergedIterator(sources, true)) {
+            while (merged.hasNext()) {
+                results.add(merged.next());
+            }
+        }
+        return results;
+    }
+
+    /** Force the memtable to disk regardless of size. */
+    public synchronized void flush() throws IOException {
+        requireOpen();
+        flushMemtable();
+    }
+
+    /** Force a full compaction regardless of table count. */
+    public synchronized void compact() throws IOException {
+        requireOpen();
+        if (sstables.size() > 1) {
+            compactAll();
+        }
+    }
+
+    public synchronized String stats() {
+        long sstableEntries = 0;
+        for (SSTableReader table : sstables) {
+            sstableEntries += table.entryCount();
+        }
+        return "memtable: " + memtable.count() + " entries / " + memtable.sizeBytes() + " bytes"
+                + " | sstables: " + sstables.size() + " (" + sstableEntries + " entries)"
+                + " | cache: " + cache.size() + " entries";
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+        if (closed) {
+            return;
+        }
+        flushMemtable();
+        wal.close();
+        for (SSTableReader table : sstables) {
+            table.close();
+        }
+        releaseDirectoryLock();
+        closed = true;
+    }
+
+    /**
+     * Test hook that simulates a process crash: releases all file handles
+     * WITHOUT flushing the memtable or rotating the WAL. After this, the only
+     * copy of unflushed data is the WAL — exactly the state a real crash
+     * leaves behind (a dead process also releases its handles and locks).
+     */
+    public synchronized void closeAbruptly() throws IOException {
+        if (closed) {
+            return;
+        }
+        wal.close();
+        for (SSTableReader table : sstables) {
+            table.close();
+        }
+        releaseDirectoryLock();
+        closed = true;
+    }
+
+    // ---------------------------------------------------------------- internals
+
+    /**
+     * LevelDB-style LOCK file: an OS-level exclusive lock stops a second
+     * process (or a second engine in this process) from opening the same
+     * directory and corrupting it with interleaved writes.
+     */
+    private void acquireDirectoryLock() throws IOException {
+        lockChannel = FileChannel.open(dir.resolve(LOCK_FILE),
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        try {
+            dirLock = lockChannel.tryLock();
+        } catch (java.nio.channels.OverlappingFileLockException sameJvm) {
+            dirLock = null;
+        }
+        if (dirLock == null) {
+            lockChannel.close();
+            throw new IOException("Data directory is locked by another engine: " + dir);
+        }
+    }
+
+    private void releaseDirectoryLock() throws IOException {
+        if (dirLock != null) {
+            dirLock.release();
+        }
+        if (lockChannel != null) {
+            lockChannel.close();
+        }
+    }
+
+    private void loadSSTables() throws IOException {
+        List<Path> files = new ArrayList<>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, SSTABLE_PREFIX + "*" + SSTABLE_SUFFIX)) {
+            stream.forEach(files::add);
+        }
+        List<SSTableReader> readers = new ArrayList<>();
+        for (Path file : files) {
+            String name = file.getFileName().toString();
+            long sequence = Long.parseLong(
+                    name.substring(SSTABLE_PREFIX.length(), name.length() - SSTABLE_SUFFIX.length()));
+            readers.add(SSTableReader.open(file, sequence));
+            nextSequence = Math.max(nextSequence, sequence + 1);
+        }
+        readers.sort(Comparator.comparingLong(SSTableReader::sequence).reversed());
+        sstables.addAll(readers);
+    }
+
+    private void recoverFromWal() throws IOException {
+        Path walPath = dir.resolve(WAL_FILE);
+        WriteAheadLog.replay(walPath, (key, value) -> memtable.put(key, value));
+        wal = new WriteAheadLog(walPath);
+    }
+
+    private void maybeFlush() throws IOException {
+        if (memtable.sizeBytes() >= config.memtableFlushBytes) {
+            flushMemtable();
+        }
+    }
+
+    private void flushMemtable() throws IOException {
+        if (memtable.isEmpty()) {
+            return;
+        }
+        long sequence = nextSequence++;
+        Path file = sstablePath(sequence);
+        SSTableWriter.write(file, memtable.iterator(), memtable.count());
+        sstables.add(0, SSTableReader.open(file, sequence));
+        memtable = new SkipListMemtable();
+        // The flushed SSTable is fsynced, so the WAL covering it can go.
+        wal.rotate();
+        if (sstables.size() >= config.compactionThreshold) {
+            compactAll();
+        }
+    }
+
+    private void compactAll() throws IOException {
+        long sequence = nextSequence++;
+        Path outputFile = sstablePath(sequence);
+        Compactor.compact(sstables, outputFile);
+
+        SSTableReader compacted = SSTableReader.open(outputFile, sequence);
+        List<SSTableReader> old = new ArrayList<>(sstables);
+        sstables.clear();
+        sstables.add(compacted);
+        // Close before delete — Windows refuses to delete open files.
+        for (SSTableReader table : old) {
+            table.close();
+            Files.deleteIfExists(table.path());
+        }
+    }
+
+    private Path sstablePath(long sequence) {
+        return dir.resolve(String.format("%s%016d%s", SSTABLE_PREFIX, sequence, SSTABLE_SUFFIX));
+    }
+
+    private void requireOpen() {
+        if (closed) {
+            throw new IllegalStateException("engine is closed");
+        }
+    }
+}

@@ -1,0 +1,131 @@
+package com.sidhvik.flashkv.bench;
+
+import com.sidhvik.flashkv.engine.LSMEngine;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Random;
+import java.util.stream.Stream;
+
+/**
+ * Throughput and latency benchmark. Usage: java ... Benchmark [numOps]
+ *
+ * Phases:
+ *   1. writes      — N puts with ~100-byte values (exercises WAL, memtable,
+ *                    flushes and compactions)
+ *   2. random hits — N gets of existing keys (cache + bloom + sparse index)
+ *   3. misses      — N/10 gets of absent keys (bloom filter fast path)
+ */
+public final class Benchmark {
+
+    private static final int VALUE_SIZE = 100;
+    private static final long SEED = 42;
+
+    public static void main(String[] args) throws Exception {
+        int numOps = args.length > 0 ? Integer.parseInt(args[0]) : 100_000;
+        Path dir = Files.createTempDirectory("flashkv-bench");
+
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            Random random = new Random(SEED);
+            byte[] value = new byte[VALUE_SIZE];
+            random.nextBytes(value);
+
+            int[] order = shuffledRange(numOps, random);
+
+            // Phase 1: writes.
+            long[] writeLatencies = new long[numOps];
+            long writeStart = System.nanoTime();
+            for (int i = 0; i < numOps; i++) {
+                long opStart = System.nanoTime();
+                engine.put(key(order[i]), value);
+                writeLatencies[i] = System.nanoTime() - opStart;
+            }
+            long writeElapsed = System.nanoTime() - writeStart;
+
+            // Phase 2: random reads of existing keys.
+            long[] readLatencies = new long[numOps];
+            long readStart = System.nanoTime();
+            for (int i = 0; i < numOps; i++) {
+                long opStart = System.nanoTime();
+                byte[] result = engine.get(key(random.nextInt(numOps)));
+                readLatencies[i] = System.nanoTime() - opStart;
+                if (result == null) {
+                    throw new IllegalStateException("lost a key!");
+                }
+            }
+            long readElapsed = System.nanoTime() - readStart;
+
+            // Phase 3: reads of absent keys (bloom filter shows off here).
+            int missOps = numOps / 10;
+            long missStart = System.nanoTime();
+            for (int i = 0; i < missOps; i++) {
+                if (engine.get("absent:" + i) != null) {
+                    throw new IllegalStateException("phantom key!");
+                }
+            }
+            long missElapsed = System.nanoTime() - missStart;
+
+            System.out.println("FlashKV benchmark — " + numOps + " ops, "
+                    + VALUE_SIZE + "-byte values");
+            System.out.println(engine.stats());
+            System.out.println();
+            report("writes      ", numOps, writeElapsed, writeLatencies);
+            report("random reads", numOps, readElapsed, readLatencies);
+            report("read misses ", missOps, missElapsed, null);
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void report(String label, int ops, long elapsedNanos, long[] latencies) {
+        double opsPerSecond = ops / (elapsedNanos / 1_000_000_000.0);
+        StringBuilder line = new StringBuilder(String.format(
+                "%s : %,10.0f ops/s", label, opsPerSecond));
+        if (latencies != null) {
+            long[] sorted = latencies.clone();
+            Arrays.sort(sorted);
+            line.append(String.format("   p50 %(,d ns   p99 %(,d ns   p999 %(,d ns",
+                    sorted[(int) (sorted.length * 0.50)],
+                    sorted[(int) (sorted.length * 0.99)],
+                    sorted[(int) (sorted.length * 0.999)]));
+        }
+        System.out.println(line);
+    }
+
+    private static String key(int i) {
+        return String.format("user:%012d", i);
+    }
+
+    private static int[] shuffledRange(int n, Random random) {
+        int[] values = new int[n];
+        for (int i = 0; i < n; i++) {
+            values[i] = i;
+        }
+        for (int i = n - 1; i > 0; i--) {
+            int j = random.nextInt(i + 1);
+            int tmp = values[i];
+            values[i] = values[j];
+            values[j] = tmp;
+        }
+        return values;
+    }
+
+    private static void deleteRecursively(Path dir) throws IOException {
+        if (!Files.exists(dir)) {
+            return;
+        }
+        try (Stream<Path> paths = Files.walk(dir)) {
+            paths.sorted(Comparator.reverseOrder()).forEach(path -> {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException ignored) {
+                    // Best effort cleanup of the temp directory.
+                }
+            });
+        }
+    }
+}
