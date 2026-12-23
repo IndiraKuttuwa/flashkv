@@ -105,6 +105,9 @@ java -cp out com.sidhvik.flashkv.test.TestRunner
 # run the benchmark
 java -cp out com.sidhvik.flashkv.bench.Benchmark 100000
 
+# print command-line usage without opening a store
+java -cp out com.sidhvik.flashkv.cli.FlashKV --help
+
 # interactive REPL
 java -cp out com.sidhvik.flashkv.cli.FlashKV mydata
 > put user:1 Sidhvik

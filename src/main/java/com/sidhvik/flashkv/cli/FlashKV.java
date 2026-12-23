@@ -3,6 +3,7 @@ package com.sidhvik.flashkv.cli;
 import com.sidhvik.flashkv.core.Entry;
 import com.sidhvik.flashkv.engine.LSMEngine;
 
+import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -11,6 +12,11 @@ import java.util.Scanner;
 
 /** Interactive REPL over the engine. Usage: java ... FlashKV [dataDir] */
 public final class FlashKV {
+
+    private static final String USAGE_MESSAGE = """
+            Usage: java -cp out com.sidhvik.flashkv.cli.FlashKV [dataDir]
+                   java -cp out com.sidhvik.flashkv.cli.FlashKV (-h | --help)
+            """;
 
     private static final String HELP_MESSAGE = """
             Available commands:
@@ -26,25 +32,58 @@ public final class FlashKV {
             """;
 
     public static void main(String[] args) throws Exception {
-        Path dir = Path.of(args.length > 0 ? args[0] : "flashkv-data");
-        try (LSMEngine engine = LSMEngine.open(dir)) {
-            System.out.println("FlashKV ready at " + dir.toAbsolutePath());
-            System.out.println("Type 'help' to see available commands.");
-            Scanner scanner = new Scanner(System.in);
+        int exitCode = run(args, System.in, System.out, System.err);
+        if (exitCode != 0) {
+            System.exit(exitCode);
+        }
+    }
+
+    public static int run(String[] args, InputStream in, PrintStream out, PrintStream err) throws Exception {
+        if (args.length > 1) {
+            err.print(USAGE_MESSAGE);
+            return 1;
+        }
+        if (args.length == 1) {
+            if (args[0].equals("--help") || args[0].equals("-h")) {
+                out.print(USAGE_MESSAGE);
+                return 0;
+            }
+            if (args[0].startsWith("-")) {
+                err.print(USAGE_MESSAGE);
+                return 1;
+            }
+        }
+
+        String folder = args.length == 0 ? "flashkv-data" : args[0];
+        Path dir;
+        LSMEngine engine;
+        try {
+            dir = Path.of(folder);
+            engine = LSMEngine.open(dir);
+        } catch (Exception e) {
+            err.println(("Could not open store at " + folder + ": " + e).replaceAll("\\R", " "));
+            return 1;
+        }
+
+        try (engine) {
+            out.println("FlashKV ready at " + dir.toAbsolutePath());
+            out.println("Type 'help' to see available commands.");
+            Scanner scanner = new Scanner(in);
             while (scanner.hasNextLine()) {
                 String line = scanner.nextLine().trim();
                 if (line.isEmpty()) {
                     continue;
                 }
                 try {
-                    if (!execute(engine, line)) {
+                    if (!execute(engine, line, out)) {
                         break;
                     }
                 } catch (Exception e) {
-                    System.out.println("error: " + e.getMessage());
+                    out.println("error: " + e.getMessage());
                 }
             }
         }
+        return 0;
     }
 
     public static boolean execute(LSMEngine engine, String line, PrintStream out) throws Exception {
@@ -115,7 +154,4 @@ public final class FlashKV {
         return true;
     }
 
-    private static boolean execute(LSMEngine engine, String line) throws Exception {
-        return execute(engine, line, System.out);
-    }
 }

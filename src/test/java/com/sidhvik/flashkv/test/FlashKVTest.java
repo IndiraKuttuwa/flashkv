@@ -3,16 +3,29 @@ package com.sidhvik.flashkv.test;
 import com.sidhvik.flashkv.cli.FlashKV;
 import com.sidhvik.flashkv.engine.LSMEngine;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 public final class FlashKVTest {
 
     public static void run() throws Exception {
+        testHelpOptions();
+        testHelpDoesNotCreateDirectory();
+        testInvalidArgumentsPrintUsageAndFail();
+        testOpenFailureForFilePath();
+        testOpenFailureForLockedStore();
+        testInvalidPathIsReported();
+        testRunExecutesRepl();
         testInvalidArgsPrintUsage();
         testInvalidPutDoesNotMutateDb();
         testInvalidDelDoesNotDeleteExisting();
@@ -20,6 +33,156 @@ public final class FlashKVTest {
         testUnknownCommandSuggestsHelp();
         testExitAndQuit();
         testValidFlow();
+    }
+
+    private static void testHelpOptions() throws Exception {
+        CliResult longHelp = runCli("--help");
+        CliResult shortHelp = runCli("-h");
+
+        Asserts.assertEquals(0, longHelp.exitCode(), "--help should succeed");
+        Asserts.assertEquals(0, shortHelp.exitCode(), "-h should succeed");
+        Asserts.assertEquals(longHelp.stdout(), shortHelp.stdout(), "help aliases should print the same text");
+        Asserts.assertTrue(longHelp.stdout().contains("Usage:"), "help should show how to start FlashKV");
+        Asserts.assertEquals("", longHelp.stderr(), "help should not print an error");
+    }
+
+    private static void testHelpDoesNotCreateDirectory() throws Exception {
+        Path workingDirectory = Files.createTempDirectory("flashkv-help-test-");
+        try {
+            Process process = new ProcessBuilder(
+                    javaExecutable(),
+                    "-cp",
+                    absoluteClassPath(),
+                    FlashKV.class.getName(),
+                    "--help")
+                    .directory(workingDirectory.toFile())
+                    .redirectErrorStream(true)
+                    .start();
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            int exitCode = process.waitFor();
+
+            Asserts.assertEquals(0, exitCode, "--help process should exit successfully");
+            Asserts.assertTrue(output.contains("Usage:"), "process help should show usage");
+            Asserts.assertTrue(!Files.exists(workingDirectory.resolve("--help")),
+                    "--help must not create a directory");
+        } finally {
+            deleteRecursively(workingDirectory);
+        }
+    }
+
+    private static void testInvalidArgumentsPrintUsageAndFail() throws Exception {
+        CliResult invalidOption = runCli("--unknown");
+        CliResult multipleFolders = runCli("first", "second");
+
+        Asserts.assertEquals(1, invalidOption.exitCode(), "unknown option should fail");
+        Asserts.assertEquals(1, multipleFolders.exitCode(), "multiple folders should fail");
+        Asserts.assertEquals(invalidOption.stderr(), multipleFolders.stderr(),
+                "invalid arguments should print the same usage text");
+        Asserts.assertTrue(invalidOption.stderr().contains("Usage:"), "invalid option should show usage");
+        Asserts.assertEquals("", invalidOption.stdout(), "invalid arguments should not print to stdout");
+    }
+
+    private static void testOpenFailureForFilePath() throws Exception {
+        Path tempDir = Files.createTempDirectory("flashkv-file-path-test-");
+        Path file = tempDir.resolve("not-a-directory");
+        Files.writeString(file, "not a directory");
+        try {
+            CliResult result = runCli(file.toString());
+
+            Asserts.assertEquals(1, result.exitCode(), "opening a file as a store should fail");
+            Asserts.assertTrue(result.stderr().contains(file.toString()), "error should include the folder");
+            Asserts.assertTrue(result.stderr().contains("FileAlreadyExistsException"),
+                    "error should include a reason even when the exception message is only the path");
+            Asserts.assertEquals(1L, result.stderr().lines().count(), "open error should be one line");
+            Asserts.assertTrue(!result.stderr().contains("Exception in thread"),
+                    "open error should not print a stack trace");
+        } finally {
+            deleteRecursively(tempDir);
+        }
+    }
+
+    private static void testOpenFailureForLockedStore() throws Exception {
+        Path tempDir = Files.createTempDirectory("flashkv-locked-store-test-");
+        try (LSMEngine ignored = LSMEngine.open(tempDir)) {
+            CliResult result = runCli(tempDir.toString());
+
+            Asserts.assertEquals(1, result.exitCode(), "opening a locked store should fail");
+            Asserts.assertTrue(result.stderr().contains(tempDir.toString()), "error should include the folder");
+            Asserts.assertTrue(result.stderr().contains("locked by another engine"),
+                    "error should explain that the store is locked");
+            Asserts.assertEquals(1L, result.stderr().lines().count(), "open error should be one line");
+        } finally {
+            deleteRecursively(tempDir);
+        }
+    }
+
+    private static void testInvalidPathIsReported() throws Exception {
+        boolean invalidPath;
+        try {
+            Path.of("*");
+            invalidPath = false;
+        } catch (InvalidPathException e) {
+            invalidPath = true;
+        }
+        if (!invalidPath) {
+            return;
+        }
+
+        CliResult result = runCli("*");
+        Asserts.assertEquals(1, result.exitCode(), "an invalid path should fail");
+        Asserts.assertTrue(result.stderr().contains("*"), "invalid-path error should include the folder");
+        Asserts.assertEquals(1L, result.stderr().lines().count(), "invalid-path error should be one line");
+    }
+
+    private static void testRunExecutesRepl() throws Exception {
+        Path tempDir = Files.createTempDirectory("flashkv-run-test-");
+        try {
+            CliResult result = runCliWithInput("put key value\nget key\nexit\n", tempDir.toString());
+            Asserts.assertEquals(0, result.exitCode(), "valid REPL session should succeed");
+            Asserts.assertTrue(result.stdout().contains("FlashKV ready at"), "REPL should announce the store");
+            Asserts.assertTrue(result.stdout().contains("value"), "REPL should execute commands");
+            Asserts.assertEquals("", result.stderr(), "valid REPL session should not print errors");
+        } finally {
+            deleteRecursively(tempDir);
+        }
+    }
+
+    private static CliResult runCli(String... args) throws Exception {
+        return runCliWithInput("", args);
+    }
+
+    private static CliResult runCliWithInput(String input, String... args) throws Exception {
+        ByteArrayOutputStream stdout = new ByteArrayOutputStream();
+        ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+        try (PrintStream out = new PrintStream(stdout, true, StandardCharsets.UTF_8);
+             PrintStream err = new PrintStream(stderr, true, StandardCharsets.UTF_8)) {
+            int exitCode = FlashKV.run(
+                    args,
+                    new ByteArrayInputStream(input.getBytes(StandardCharsets.UTF_8)),
+                    out,
+                    err);
+            return new CliResult(
+                    exitCode,
+                    stdout.toString(StandardCharsets.UTF_8),
+                    stderr.toString(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static String javaExecutable() {
+        String executable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
+        return Path.of(System.getProperty("java.home"), "bin", executable).toString();
+    }
+
+    private static String absoluteClassPath() {
+        Path workingDirectory = Path.of("").toAbsolutePath();
+        return Stream.of(System.getProperty("java.class.path").split(Pattern.quote(File.pathSeparator), -1))
+                .map(Path::of)
+                .map(path -> path.isAbsolute() ? path : workingDirectory.resolve(path))
+                .map(Path::toString)
+                .collect(Collectors.joining(File.pathSeparator));
+    }
+
+    private record CliResult(int exitCode, String stdout, String stderr) {
     }
 
     private static void testInvalidArgsPrintUsage() throws Exception {
