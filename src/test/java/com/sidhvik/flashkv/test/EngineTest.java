@@ -8,6 +8,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
@@ -26,6 +28,8 @@ public final class EngineTest {
         reopenedTableGetReturnsDefensiveCopy();
         reopenedMemtableGetReturnsDefensiveCopy();
         walRecoveryAfterReopen();
+        writesSurviveTornWalRecovery();
+        recoveryKeepsOnlyCompleteWalRecords();
         flushedDataSurvivesReopen();
         deleteShadowsOlderSSTable();
         compactionShrinksTablesAndKeepsData();
@@ -252,6 +256,62 @@ public final class EngineTest {
         } finally {
             deleteRecursively(dir);
         }
+    }
+
+    private static void writesSurviveTornWalRecovery() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine engine = LSMEngine.open(dir);
+            engine.put("before", value(1));
+            engine.closeAbruptly();
+            Files.write(dir.resolve("wal.log"), new byte[]{0, 0, 0, 20, 1, 2, 3}, StandardOpenOption.APPEND);
+
+            engine = LSMEngine.open(dir);
+            engine.put("after", value(2));
+            engine.closeAbruptly();
+
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertArrayEquals(value(1), reopened.get("before"), "original write survives");
+                assertArrayEquals(value(2), reopened.get("after"), "write after torn record survives");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void recoveryKeepsOnlyCompleteWalRecords() throws IOException {
+        Path dir = tempDir();
+        try {
+            Path path = dir.resolve("wal.log");
+            LSMEngine engine = LSMEngine.open(dir);
+            engine.put("é", value(1));
+            engine.delete("deleted");
+            byte[] prefix = Files.readAllBytes(path);
+            engine.put("last", new byte[]{42});
+            engine.closeAbruptly();
+            byte[] intact = Files.readAllBytes(path);
+
+            checkWalRecovery(dir, intact, intact, "clean log");
+            checkWalRecovery(dir, new byte[0], new byte[0], "empty log");
+            checkWalRecovery(dir, new byte[]{0, 0}, new byte[0], "torn first record");
+            for (int end = prefix.length + 1; end < intact.length; end++) {
+                checkWalRecovery(dir, Arrays.copyOf(intact, end), prefix, "torn record at " + end);
+            }
+            intact[intact.length - 1] ^= 1;
+            checkWalRecovery(dir, intact, prefix, "bad checksum");
+            intact[intact.length - 1] ^= 1; // restore the checksum before damaging the length
+            intact[prefix.length] = -1;
+            checkWalRecovery(dir, intact, prefix, "invalid length");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void checkWalRecovery(Path dir, byte[] input, byte[] expected, String message) throws IOException {
+        Path path = dir.resolve("wal.log");
+        Files.write(path, input);
+        LSMEngine.open(dir).closeAbruptly();
+        assertArrayEquals(expected, Files.readAllBytes(path), message);
     }
 
     private static void flushedDataSurvivesReopen() throws IOException {

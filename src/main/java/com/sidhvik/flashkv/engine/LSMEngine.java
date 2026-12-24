@@ -378,7 +378,7 @@ public final class LSMEngine implements KVStore {
 
     private void recoverFromWal() throws IOException {
         Path walPath = dir.resolve(WAL_FILE);
-        WriteAheadLog.replay(walPath, (key, value) -> memtable.put(key, value));
+        WriteAheadLog.recover(walPath, (key, value) -> memtable.put(key, value));
         wal = new WriteAheadLog(walPath);
     }
 
