@@ -114,8 +114,9 @@ public final class LSMEngine implements KVStore {
     @Override
     public synchronized void put(String key, byte[] value) throws IOException {
         requireOpen();
-        if (key == null || value == null) {
-            throw new IllegalArgumentException("key and value must be non-null");
+        requireValidKey(key, "key");
+        if (value == null) {
+            throw new IllegalArgumentException("value must be non-null");
         }
         byte[] storedValue = copyValue(value);
         wal.append(key, storedValue);
@@ -127,9 +128,7 @@ public final class LSMEngine implements KVStore {
     @Override
     public synchronized void delete(String key) throws IOException {
         requireOpen();
-        if (key == null) {
-            throw new IllegalArgumentException("key must be non-null");
-        }
+        requireValidKey(key, "key");
         wal.append(key, null);
         memtable.put(key, null);
         cache.remove(key);
@@ -139,9 +138,7 @@ public final class LSMEngine implements KVStore {
     @Override
     public synchronized byte[] get(String key) throws IOException {
         requireOpen();
-        if (key == null) {
-            throw new IllegalArgumentException("key must be non-null");
-        }
+        requireValidKey(key, "key");
         byte[] cached = cache.get(key);
         if (cached != null) {
             return copyValue(cached);
@@ -173,12 +170,8 @@ public final class LSMEngine implements KVStore {
     @Override
     public synchronized List<Entry> scan(String from, String to) throws IOException {
         requireOpen();
-        if (from == null) {
-            throw new IllegalArgumentException("from must be non-null");
-        }
-        if (to == null) {
-            throw new IllegalArgumentException("to must be non-null");
-        }
+        requireValidKey(from, "from");
+        requireValidKey(to, "to");
         List<MergedIterator.Source> sources = new ArrayList<>();
         sources.add(new MergedIterator.Source(
                 memtable.rangeIterator(from, to), Long.MAX_VALUE));
@@ -435,6 +428,25 @@ public final class LSMEngine implements KVStore {
     private void requireOpen() {
         if (closed) {
             throw new IllegalStateException("engine is closed");
+        }
+    }
+
+    private static void requireValidKey(String key, String name) {
+        if (key == null) {
+            throw new IllegalArgumentException(name + " must be non-null");
+        }
+        int len = key.length();
+        for (int i = 0; i < len; i++) {
+            char c = key.charAt(i);
+            if (Character.isSurrogate(c)) {
+                if (!Character.isHighSurrogate(c)
+                        || i + 1 >= len
+                        || !Character.isLowSurrogate(key.charAt(i + 1))) {
+                    throw new IllegalArgumentException(
+                            name + " must be valid Unicode (unpaired surrogate at index " + i + ")");
+                }
+                i++;
+            }
         }
     }
 }
