@@ -129,22 +129,17 @@ public final class Benchmark {
     }
 
     private static void deleteRecursively(Path dir) throws IOException {
+        if (!Files.exists(dir)) {
+            return;
+        }
         try (Stream<Path> paths = Files.walk(dir)) {
-            IOException failure = null;
-            for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) {
+            paths.sorted(Comparator.reverseOrder()).forEach(path -> {
                 try {
                     Files.deleteIfExists(path);
-                } catch (IOException e) {
-                    if (failure == null) {
-                        failure = e;
-                    } else {
-                        failure.addSuppressed(e);
-                    }
+                } catch (IOException ignored) {
+                    // Best effort cleanup of the temp directory.
                 }
-            }
-            if (failure != null) {
-                throw failure;
-            }
+            });
         }
     }
 }

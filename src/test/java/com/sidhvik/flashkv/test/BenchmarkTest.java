@@ -56,7 +56,7 @@ public final class BenchmarkTest {
     private static ProcessResult runBenchmark(String... args)
             throws IOException, InterruptedException {
         String javaExecutable = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-        ProcessBuilder builder = new ProcessBuilder(javaExecutable, "-cp",
+        ProcessBuilder builder = new ProcessBuilder(javaExecutable, "-Duser.language=en", "-cp",
                 System.getProperty("java.class.path"), Benchmark.class.getName());
         builder.command().addAll(java.util.List.of(args));
         Process process = builder.redirectErrorStream(true).start();
