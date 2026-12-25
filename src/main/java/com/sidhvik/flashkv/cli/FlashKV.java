@@ -3,6 +3,8 @@ package com.sidhvik.flashkv.cli;
 import com.sidhvik.flashkv.core.Entry;
 import com.sidhvik.flashkv.engine.LSMEngine;
 
+import java.io.InputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
@@ -11,68 +13,182 @@ import java.util.Scanner;
 /** Interactive REPL over the engine. Usage: java ... FlashKV [dataDir] */
 public final class FlashKV {
 
+    private static final String USAGE_MESSAGE = """
+            Usage: java -cp out com.sidhvik.flashkv.cli.FlashKV [dataDir]
+                   java -cp out com.sidhvik.flashkv.cli.FlashKV (-h | --help)
+            """;
+
+    private static final String HELP_MESSAGE = """
+            Available commands:
+              put <key> <value>  - Store a value
+              get <key>          - Retrieve a value
+              del <key>          - Delete a key
+              scan <from> <to>   - Scan a key range
+              stats              - Show database statistics
+              flush              - Flush memtable
+              compact            - Compact storage
+              help               - Show available commands
+              exit / quit        - Exit FlashKV
+              Keys containing spaces must be enclosed in double quotes.
+              Example: put "my key" hello world
+            """;
+
     public static void main(String[] args) throws Exception {
-        Path dir = Path.of(args.length > 0 ? args[0] : "flashkv-data");
-        try (LSMEngine engine = LSMEngine.open(dir)) {
-            System.out.println("FlashKV ready at " + dir.toAbsolutePath());
-            System.out.println("Commands: put <k> <v> | get <k> | del <k> | scan <from> <to> | stats | flush | compact | exit");
-            Scanner scanner = new Scanner(System.in);
+        int exitCode = run(args, System.in, System.out, System.err);
+        if (exitCode != 0) {
+            System.exit(exitCode);
+        }
+    }
+
+    public static int run(String[] args, InputStream in, PrintStream out, PrintStream err) throws Exception {
+        if (args.length > 1) {
+            err.print(USAGE_MESSAGE);
+            return 1;
+        }
+        if (args.length == 1) {
+            if (args[0].equals("--help") || args[0].equals("-h")) {
+                out.print(USAGE_MESSAGE);
+                return 0;
+            }
+            if (args[0].startsWith("-")) {
+                err.print(USAGE_MESSAGE);
+                return 1;
+            }
+        }
+
+        String folder = args.length == 0 ? "flashkv-data" : args[0];
+        Path dir;
+        LSMEngine engine;
+        try {
+            dir = Path.of(folder);
+            engine = LSMEngine.open(dir);
+        } catch (Exception e) {
+            err.println(("Could not open store at " + folder + ": " + e).replaceAll("\\R", " "));
+            return 1;
+        }
+
+        try (engine) {
+            out.println("FlashKV ready at " + dir.toAbsolutePath());
+            out.println("Type 'help' to see available commands.");
+            Scanner scanner = new Scanner(in);
             while (scanner.hasNextLine()) {
                 String line = scanner.nextLine().trim();
                 if (line.isEmpty()) {
                     continue;
                 }
                 try {
-                    if (!execute(engine, line)) {
+                    if (!execute(engine, line, out)) {
                         break;
                     }
                 } catch (Exception e) {
-                    System.out.println("error: " + e.getMessage());
+                    out.println("error: " + e.getMessage());
                 }
             }
         }
+        return 0;
     }
 
-    private static boolean execute(LSMEngine engine, String line) throws Exception {
-        String[] parts = line.split("\\s+", 2);
+    private record ParsedKey(String key, String rest) {}
+
+    private static ParsedKey parseKey(String input) {
+        input = input.stripLeading();
+
+        if (input.isEmpty()) {
+            return null;
+        }
+
+        if (input.startsWith("\"")) {
+            int end = input.indexOf('"', 1);
+
+            if (end == -1) {
+                return null;
+            }
+
+            if (end + 1 < input.length()
+                    && !Character.isWhitespace(input.charAt(end + 1))) {
+                return null;
+            }
+
+            String key = input.substring(1, end);
+            String rest = input.substring(end + 1).stripLeading();
+
+            return new ParsedKey(key, rest);
+        }
+
+        int end = 0;
+
+        while (end < input.length()
+                && !Character.isWhitespace(input.charAt(end))) {
+            end++;
+        }
+
+        return new ParsedKey(
+                input.substring(0, end),
+                input.substring(end).stripLeading()
+        );
+    }
+
+    public static boolean execute(LSMEngine engine, String line, PrintStream out) throws Exception {
+        String[] parts = line.trim().split("\\s+", 2);
         String command = parts[0].toLowerCase();
         switch (command) {
             case "put" -> {
-                String[] keyValue = parts[1].split("\\s+", 2);
-                engine.put(keyValue[0], keyValue[1].getBytes(StandardCharsets.UTF_8));
-                System.out.println("ok");
+                ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
+                if (parsed == null || parsed.rest().isBlank()) {
+                    out.println("Usage: put <key> <value>");
+                    break;
+                }
+                engine.put(parsed.key(), parsed.rest().getBytes(StandardCharsets.UTF_8));
+                out.println("ok");
             }
             case "get" -> {
-                byte[] value = engine.get(parts[1].trim());
-                System.out.println(value == null ? "(nil)" : new String(value, StandardCharsets.UTF_8));
+                ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
+                if (parsed == null || !parsed.rest().isEmpty()) {
+                    out.println("Usage: get <key>");
+                    break;
+                }
+                byte[] value = engine.get(parsed.key());
+                out.println(value == null ? "(nil)" : new String(value, StandardCharsets.UTF_8));
             }
             case "del" -> {
-                engine.delete(parts[1].trim());
-                System.out.println("ok");
+                ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
+                if (parsed == null || !parsed.rest().isEmpty()) {
+                    out.println("Usage: del <key>");
+                    break;
+                }
+                engine.delete(parsed.key());
+                out.println("ok");
             }
             case "scan" -> {
-                String[] range = parts[1].split("\\s+", 2);
-                List<Entry> entries = engine.scan(range[0], range[1]);
-                for (Entry entry : entries) {
-                    System.out.println(entry.key() + " = " + new String(entry.value(), StandardCharsets.UTF_8));
+                ParsedKey from = parseKey(parts.length < 2 ? "" : parts[1]);
+                ParsedKey to = from == null ? null : parseKey(from.rest());
+                if (to == null || !to.rest().isEmpty()) {
+                    out.println("Usage: scan <from> <to>");
+                    break;
                 }
-                System.out.println("(" + entries.size() + " entries)");
+                List<Entry> entries = engine.scan(from.key(), to.key());
+                for (Entry entry : entries) {
+                    out.println(entry.key() + " = " + new String(entry.value(), StandardCharsets.UTF_8));
+                }
+                out.println("(" + entries.size() + " entries)");
             }
-            case "stats" -> System.out.println(engine.stats());
+            case "stats" -> out.println(engine.stats());
             case "flush" -> {
                 engine.flush();
-                System.out.println("ok");
+                out.println("ok");
             }
             case "compact" -> {
                 engine.compact();
-                System.out.println("ok");
+                out.println("ok");
             }
+            case "help" -> out.println(HELP_MESSAGE);
             case "exit", "quit" -> {
-                System.out.println("bye");
+                out.println("bye");
                 return false;
             }
-            default -> System.out.println("unknown command: " + command);
+            default -> out.println("Unknown command: " + command + ". Type 'help' to see available commands.");
         }
         return true;
     }
+
 }

@@ -12,6 +12,7 @@ public final class TestRunner {
 
     public static void main(String[] args) {
         Map<String, TestCase> tests = new LinkedHashMap<>();
+        tests.put("EntryTest", EntryTest::run);
         tests.put("SkipListTest", SkipListTest::run);
         tests.put("BloomFilterTest", BloomFilterTest::run);
         tests.put("LRUCacheTest", LRUCacheTest::run);
@@ -19,6 +20,7 @@ public final class TestRunner {
         tests.put("SSTableTest", SSTableTest::run);
         tests.put("EngineTest", EngineTest::run);
         tests.put("BenchmarkTest", BenchmarkTest::run);
+        tests.put("FlashKVTest", FlashKVTest::run);
 
         int failures = 0;
         for (Map.Entry<String, TestCase> test : tests.entrySet()) {

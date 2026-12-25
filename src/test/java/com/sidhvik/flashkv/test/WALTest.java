@@ -18,7 +18,9 @@ public final class WALTest {
 
     public static void run() throws IOException {
         appendAndReplay();
+        payloadSizeLimit();
         tornTailIsIgnored();
+        failedRecoveryLeavesLogAlone();
         rotateStartsFresh();
     }
 
@@ -47,6 +49,33 @@ public final class WALTest {
         Files.delete(path);
     }
 
+    private static void payloadSizeLimit() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal", ".log");
+        int limit = 64 * 1024 * 1024;
+        // The keys take two and three UTF-8 bytes, respectively.
+        byte[] value = new byte[limit - 2 * Integer.BYTES - 2];
+        try {
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                wal.append("é", value);
+                long before = Files.size(path);
+                try {
+                    wal.append("€", value);
+                    throw new AssertionError("accepted a payload one byte over the limit");
+                } catch (IllegalArgumentException e) {
+                    assertTrue(e.getMessage().contains(String.valueOf(limit)), "error names the limit");
+                }
+                assertEquals(before, Files.size(path), "rejected append writes nothing");
+                wal.append("later", new byte[]{1});
+            }
+
+            List<String> keys = new ArrayList<>();
+            WriteAheadLog.replay(path, (key, bytes) -> keys.add(key));
+            assertEquals(List.of("é", "later"), keys, "replay at the limit and after rejection");
+        } finally {
+            Files.deleteIfExists(path);
+        }
+    }
+
     private static void tornTailIsIgnored() throws IOException {
         Path path = Files.createTempFile("flashkv-wal", ".log");
         Files.delete(path);
@@ -62,10 +91,37 @@ public final class WALTest {
             out.write(new byte[]{0, 0, 0, 50, 1, 2, 3, 4, 5});
         }
 
+        byte[] before = Files.readAllBytes(path);
         int count = WriteAheadLog.replay(path, (key, value) -> {
         });
+        assertArrayEquals(before, Files.readAllBytes(path), "plain replay leaves the torn tail alone");
         assertEquals(10, count, "torn tail record must be skipped, intact records kept");
         Files.delete(path);
+    }
+
+    private static void failedRecoveryLeavesLogAlone() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal", ".log");
+        try {
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                wal.append("first", new byte[]{1});
+                wal.append("second", new byte[]{2});
+            }
+            byte[] before = Files.readAllBytes(path);
+            IllegalStateException failure = new IllegalStateException("consumer failed");
+            try {
+                WriteAheadLog.recover(path, (key, value) -> {
+                    if (key.equals("second")) {
+                        throw failure;
+                    }
+                });
+                throw new AssertionError("recovery swallowed the failure");
+            } catch (IllegalStateException e) {
+                assertTrue(e == failure, "propagate the original failure");
+            }
+            assertArrayEquals(before, Files.readAllBytes(path), "failed recovery preserves the log");
+        } finally {
+            Files.deleteIfExists(path);
+        }
     }
 
     private static void rotateStartsFresh() throws IOException {

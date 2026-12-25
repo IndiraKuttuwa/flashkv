@@ -99,11 +99,14 @@ javac -d out $(find src -name '*.java')
 # compile in Windows PowerShell
 javac -d out (Get-ChildItem src -Recurse -Filter *.java).FullName
 
-# run the test suite (skip list, bloom filter, LRU, WAL, SSTable, engine + crash recovery + locking)
+# run the test suite (skip list, bloom filter, LRU, WAL, SSTable, engine + crash recovery + locking, REPL)
 java -cp out com.sidhvik.flashkv.test.TestRunner
 
 # run the benchmark
 java -cp out com.sidhvik.flashkv.bench.Benchmark 100000
+
+# print command-line usage without opening a store
+java -cp out com.sidhvik.flashkv.cli.FlashKV --help
 
 # interactive REPL
 java -cp out com.sidhvik.flashkv.cli.FlashKV mydata
@@ -115,6 +118,18 @@ Sidhvik
 ```
 
 Maven users: `mvn package` produces a runnable jar. It does not run the tests; use the command above.
+
+## Engine configuration
+
+`LSMEngine.open(dir)` uses the defaults below. To change them, pass an `LSMEngine.Config` to `LSMEngine.open(dir, config)`. A null config or any setting below 1 causes `open` to throw `IllegalArgumentException` before creating the store directory.
+
+| Setting | Default | Unit | Larger values | Smaller values |
+|---|---:|---|---|---|
+| `memtableFlushBytes` | 1,048,576 (1 MiB) | bytes | Buffer more data in memory and flush less often | Use less memory and flush more often |
+| `compactionThreshold` | 4 | SSTables | Merge less often, leaving more tables for reads to check | Merge more often. At 1, every flush compacts the store to at most one table |
+| `cacheCapacity` | 10,000 | entries | Keep more keys in memory and reduce cache misses | Use less memory and evict entries sooner |
+
+For large byte counts, use a `long` literal. For example, `4L << 30` gives 4 GiB, while `4 << 30` overflows to zero before assignment.
 
 ## Design decisions & trade-offs
 
